@@ -67,8 +67,11 @@ No basta con prometerlo en un comentario:
 - **Leer un saldo es una agregación**, no una lectura de columna. Con el índice
   `(employee, leave_type)` es barata al volumen previsto.
 - **Aprobar exige serializar.** Dos aprobaciones simultáneas contra el mismo
-  saldo podrían pasar ambas el chequeo de RN-43. Los servicios bloquean las
-  solicitudes de la persona (`_lock_requests_of`) antes de leer el saldo.
+  saldo podrían pasar ambas el chequeo de RN-43. Los servicios bloquean la
+  **ficha** de la persona y sus solicitudes (`_lock_leave_of`) antes de leer el
+  saldo. La ficha no es un adorno: es la única fila que siempre existe, y sin
+  ella un ajuste de saldo sobre alguien que aún no tiene solicitudes no bloquea
+  nada (revisión de la Fase 6, anexo).
 - **Los asientos de ajuste no se deshacen**: se compensan con el contrario, y
   ambos quedan. Es exactamente lo que se busca.
 

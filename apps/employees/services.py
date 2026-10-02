@@ -117,6 +117,20 @@ def record_sensitive_access(*, employee: Employee, actor, request: HttpRequest) 
     )
 
 
+def lock_employee(employee_id: int) -> None:
+    """Toma el bloqueo de fila de una persona, para serializar su expediente.
+
+    Es la **única fila que siempre existe** para alguien, así que sirve de
+    exclusión mutua cuando lo que hay que serializar —un saldo, un calendario—
+    puede todavía no tener ninguna fila propia: un `SELECT ... FOR UPDATE` sobre
+    un conjunto vacío no bloquea nada y el candado se vuelve decorativo.
+
+    La expone `employees` porque la tabla es suya: otra app no consulta su
+    modelo (ADR-001). En SQLite es un `SELECT` inocuo.
+    """
+    list(Employee.objects.select_for_update().filter(pk=employee_id).values_list("pk", flat=True))
+
+
 def _validate_minimum_age(person: Person, hire_date: dt.date) -> None:
     """RN-04: edad mínima a la fecha de ingreso.
 

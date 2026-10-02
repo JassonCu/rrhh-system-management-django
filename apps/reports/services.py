@@ -60,17 +60,17 @@ def export_to_excel(*, slug: str, result: ReportResult, filters: Filters) -> byt
     # El nombre de hoja de Excel admite 31 caracteres y ni `[]:*?/\`.
     sheet.title = _sheet_title(str(spec.title))
 
-    sheet.append([str(spec.title)])
+    sheet.append([_as_cell(spec.title)])
     sheet["A1"].font = Font(bold=True, size=14)
-    sheet.append([filters.describe()])
+    sheet.append([_as_cell(filters.describe())])
     moment = timezone.localtime().strftime("%Y-%m-%d %H:%M")
-    sheet.append([_("Generated on %(moment)s") % {"moment": moment}])
+    sheet.append([_as_cell(_("Generated on %(moment)s") % {"moment": moment})])
     sheet.append([])
 
     # `append([])` no crea celdas, así que `max_row` no avanza: el índice se
     # toma **después** de escribir el encabezado, o se estilaría la fila
     # equivocada y el panel se congelaría donde no toca.
-    sheet.append([str(column.label) for column in result.columns])
+    sheet.append([_as_cell(column.label) for column in result.columns])
     header_row = sheet.max_row
     for cell in sheet[header_row]:
         cell.font = Font(bold=True)
@@ -82,7 +82,7 @@ def export_to_excel(*, slug: str, result: ReportResult, filters: Filters) -> byt
     if result.truncated:
         # El archivo viaja solo: si se recortó, tiene que decirlo dentro.
         sheet.append([])
-        sheet.append([_("The report was cut: only the first rows are included.")])
+        sheet.append([_as_cell(_("The report was cut: only the first rows are included."))])
         sheet[sheet.max_row][0].font = Font(bold=True, color="B3261E")
 
     if result.totals:
@@ -199,8 +199,16 @@ def _as_cell(value):
 def _neutralise(text: str) -> str:
     """Antepone un apóstrofo al texto que Excel tomaría por fórmula.
 
-    El apóstrofo no se ve en la celda: solo le dice a Excel que lo trate como
-    texto. Es la defensa estándar contra la inyección de fórmulas, y va aquí
-    —en el punto de escritura— para que ningún reporte futuro la olvide.
+    Es la defensa estándar contra la inyección de fórmulas, y va aquí —en el
+    punto de escritura, por donde pasa **todo** lo que entra en la hoja, no solo
+    el cuerpo de la tabla— para que ningún reporte futuro la olvide.
+
+    **El apóstrofo se ve en la celda.** Excel lo oculta cuando el archivo marca
+    la celda con el estilo `quotePrefix`, y openpyxl no lo pone: escribe el
+    apóstrofo como un carácter más del texto. Se acepta el costo estético en
+    lugar de poner la marca a mano, porque para ponerla habría que adivinar si
+    un apóstrofo inicial es nuestro o del dato —un apellido como `'Ndiaye`
+    perdería el suyo—. Además solo aparece en texto que Excel habría ejecutado,
+    que es justo lo que conviene que se note.
     """
     return f"'{text}" if text.startswith(FORMULA_STARTERS) else text

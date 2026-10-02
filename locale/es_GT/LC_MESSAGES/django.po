@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: Ceiba RH\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-09-28 20:44-0600\n"
+"POT-Creation-Date: 2026-10-01 22:44-0600\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: Equipo Ceiba RH\n"
 "Language-Team: es_GT\n"
@@ -3519,8 +3519,8 @@ msgstr "Solicitudes del período y el saldo de cada tipo de ausencia."
 msgid "Headcount and contracts"
 msgstr "Plantilla y contratos"
 
-msgid "Active people, their contract and what expires in the period."
-msgstr "Personas activas, su contrato y lo que vence en el período."
+msgid "People employed in the period, their contract and what expires."
+msgstr "Personas con vínculo en el período, su contrato y lo que vence."
 
 #
 #
@@ -3528,8 +3528,8 @@ msgstr "Personas activas, su contrato y lo que vence en el período."
 msgid "Files and expiries"
 msgstr "Expedientes y vencimientos"
 
-msgid "Documents on file and those expiring in the period."
-msgstr "Documentos del expediente y los que vencen en el período."
+msgid "Documents valid in the period and those expiring in it."
+msgstr "Documentos vigentes en el período y los que vencen en él."
 
 msgid "All within my scope"
 msgstr "Todo lo que puedo ver"

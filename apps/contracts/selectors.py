@@ -9,6 +9,7 @@ obtiene a través de la FK del contrato, sin importarlo.
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import dataclass
 
 from django.db.models import Q, QuerySet
 from django.shortcuts import get_object_or_404
@@ -43,6 +44,27 @@ def _day(on: dt.date | None) -> dt.date:
 
 def _assignment_covers(on: dt.date) -> Q:
     return Q(start_date__lte=on) & (Q(end_date__isnull=True) | Q(end_date__gte=on))
+
+
+def _contract_ends_on_or_after(day: dt.date) -> Q:
+    """El vínculo seguía vivo ese día, según su fin **efectivo**.
+
+    El fin efectivo es la baja si la hubo y, si no, el plazo pactado: una baja
+    anticipada termina el vínculo aunque el contrato dijera otra fecha.
+    """
+    return Q(termination_date__gte=day) | (
+        Q(termination_date__isnull=True) & (Q(end_date__isnull=True) | Q(end_date__gte=day))
+    )
+
+
+def _contract_covers(on: dt.date) -> Q:
+    """Cubre ese día.
+
+    Es la versión en SQL de `EmploymentContract.covers`. Existen las dos porque la
+    propiedad responde sobre una fila que ya se tiene y esto filtra antes de
+    traerlas; si alguna de las dos cambia, la otra tiene que cambiar con ella.
+    """
+    return Q(start_date__lte=on) & _contract_ends_on_or_after(on)
 
 
 def contracts_visible_for(user) -> QuerySet[EmploymentContract]:
@@ -157,6 +179,133 @@ def live_contract_of(employee_id: int) -> EmploymentContract | None:
     return EmploymentContract.objects.filter(
         employee_id=employee_id, status__in=LIVE_STATUSES
     ).first()
+
+
+def contract_covering(employee_id: int, on: dt.date) -> EmploymentContract | None:
+    """El contrato que cubría ese día, **aunque hoy esté terminado o vencido**.
+
+    `live_contract_of` responde «¿qué vínculo hay hoy?». Un reporte de marzo
+    necesita otra pregunta: «¿qué vínculo había en marzo?». Responder la primera
+    para contestar la segunda hace que un reporte del pasado cambie cada vez que
+    alguien firma un contrato nuevo, que es lo contrario de un reporte.
+
+    Sin alcance de usuario, como `live_contract_of`: lo acota quien llama.
+    """
+    return (
+        EmploymentContract.objects.filter(_contract_covers(on), employee_id=employee_id)
+        .exclude(status=ContractStatus.DRAFT)
+        .order_by("-start_date")
+        .first()
+    )
+
+
+def contracts_overlapping(
+    employee_id: int, *, start: dt.date, end: dt.date
+) -> QuerySet[EmploymentContract]:
+    """Contratos que tocaron ese rango, del más reciente al más antiguo.
+
+    Sirve para describir un período en el que el vínculo **terminó**: si nadie
+    cubría el cierre, el último que lo tocó es el que lo cuenta.
+    """
+    return (
+        EmploymentContract.objects.filter(
+            _contract_ends_on_or_after(start), start_date__lte=end, employee_id=employee_id
+        )
+        .exclude(status=ContractStatus.DRAFT)
+        .order_by("-start_date")
+    )
+
+
+@dataclass(frozen=True)
+class ContractSpan:
+    """Un vínculo visto como intervalo, con lo poco que un cálculo necesita.
+
+    `end` es el fin **efectivo** —la baja si la hubo—, o `None` si sigue abierto.
+    Se devuelve esto y no el modelo entero porque quien recorre muchos días por
+    muchas personas no necesita el objeto: necesita saber si ese día contaba.
+    """
+
+    contract_id: int
+    employee_id: int
+    company_id: int
+    start: dt.date
+    end: dt.date | None
+
+    def covers(self, day: dt.date) -> bool:
+        return self.start <= day and (self.end is None or day <= self.end)
+
+
+def contract_spans(employee_ids, *, start: dt.date, end: dt.date) -> dict[int, list[ContractSpan]]:
+    """Vínculos de **varias** personas que tocan el rango, en una sola consulta.
+
+    Versión en bloque de `contract_covering`. Preguntar de a una cuesta una
+    consulta por persona —y por día, si además hay que recorrer el calendario—,
+    que es exactamente cómo se construye un reporte que no se puede usar.
+
+    Cada lista viene del más reciente al más antiguo, como `contracts_overlapping`.
+    """
+    spans: dict[int, list[ContractSpan]] = {}
+    if not employee_ids:
+        return spans
+    rows = (
+        EmploymentContract.objects.filter(
+            _contract_ends_on_or_after(start), employee_id__in=employee_ids, start_date__lte=end
+        )
+        .exclude(status=ContractStatus.DRAFT)
+        .order_by("-start_date")
+        .values_list(
+            "id", "employee_id", "company_id", "start_date", "termination_date", "end_date"
+        )
+    )
+    for contract_id, employee_id, company_id, start_date, termination, planned in rows:
+        spans.setdefault(employee_id, []).append(
+            ContractSpan(
+                contract_id=contract_id,
+                employee_id=employee_id,
+                company_id=company_id,
+                start=start_date,
+                end=termination or planned,
+            )
+        )
+    return spans
+
+
+def contracts_by_id(contract_ids) -> dict[int, EmploymentContract]:
+    """Esos contratos, indexados por id, en una sola consulta.
+
+    Sin alcance: quien llama ya resolvió el suyo —estos ids salen de
+    `contract_spans`— y lo que se busca aquí es no volver a la base por cada fila.
+    """
+    if not contract_ids:
+        return {}
+    return EmploymentContract.objects.in_bulk(set(contract_ids))
+
+
+def primary_assignments_in(
+    contract_ids, *, start: dt.date, end: dt.date
+) -> dict[int, list[Assignment]]:
+    """Asignaciones principales de esos contratos que tocan el rango.
+
+    En bloque, por lo mismo que `contract_spans`: quien necesita el puesto de
+    cincuenta personas a una fecha no puede pagar cincuenta consultas. Quien llama
+    elige, con `Assignment.covers`, la que corresponde a **su** fecha.
+    """
+    assignments: dict[int, list[Assignment]] = {}
+    if not contract_ids:
+        return assignments
+    rows = (
+        Assignment.objects.filter(
+            Q(end_date__isnull=True) | Q(end_date__gte=start),
+            contract_id__in=contract_ids,
+            is_primary=True,
+            start_date__lte=end,
+        )
+        .select_related("position__department", "position__job_grade")
+        .order_by("-start_date")
+    )
+    for assignment in rows:
+        assignments.setdefault(assignment.contract_id, []).append(assignment)
+    return assignments
 
 
 def drafts_for(user) -> QuerySet[EmploymentContract]:

@@ -112,6 +112,71 @@ separación de funciones.
 | Decoradores de rol | Sin sesión redirigen; rol insuficiente da 403; apilados con `permission_required` exigen ambas cosas; `AUDITOR` no gana escritura |
 | `seed_demo` | Sin contraseñas utilizables, sin privilegios elevados, no alcanzable por web y ausente en producción |
 
+
+---
+
+## Anexo — segunda revisión (1 de octubre de 2026)
+
+Revisión de seguimiento de las correcciones de arriba. H-3 y H-4 se confirman
+completas; H-1 y H-2 estaban **incompletas en cobertura**: dos valores no pasaban
+por la defensa. Ninguno de los dos era alcanzable con datos de nadie, así que son
+trampas puestas para el futuro más que agujeros de hoy. Se cierran igual, porque
+«hoy no llega ahí» es una propiedad que se pierde sin que nadie se dé cuenta.
+
+### A-1 — La línea de filtros del Excel no pasaba por la defensa · **Baja** · corregido
+
+`sheet.append([filters.describe()])` era la única celda del libro que no pasaba
+por `_as_cell`. La descripción interpola el departamento, y su código es un campo
+libre que `HR_ADMIN` llena: `=WEBSERVICE(...)` cabe ahí.
+
+**Por qué no llegaba a disparar:** `describe()` empieza con la fecha inicial, así
+que la celda siempre empieza por un dígito y openpyxl nunca la marca como
+fórmula. Era un accidente del orden del texto, no una defensa: reordenar la frase
+o añadir un filtro por delante reabría H-1 en esa línea.
+
+**Corrección:** **todo** lo que se escribe en la hoja pasa ahora por `_as_cell`
+—título, filtros, sello de generación, encabezados y aviso de recorte—, no solo
+el cuerpo de la tabla. La prueba no depende del orden del texto: usa unos filtros
+cuya descripción empieza por `=`.
+
+**Prueba:** `test_the_filters_line_is_written_as_text_too`.
+
+### A-2 — Los encabezados de la tabla del PDF no se escapaban · **Baja** · corregido
+
+`Paragraph(f"<b>{column.label}</b>", ...)` era el único valor que llegaba a un
+párrafo de ReportLab sin pasar por `_text`. No era explotable: las cuatro listas
+de columnas son literales traducidos, ninguno viene de la base.
+
+**Corrección:** el encabezado usa el mismo escape que la celda y que el total. Si
+algún día una columna se arma con un dato —un reporte por departamento, por
+ejemplo—, la defensa ya está puesta.
+
+**Prueba:** `test_the_pdf_escapes_the_column_headers`, por contraste: el mismo
+marcado sin escapar hace reventar a ReportLab al intentar cargar el recurso.
+
+### Corregido de paso
+
+El comentario de `_neutralise` afirmaba que el apóstrofo no se ve en la celda.
+Es falso: Excel lo oculta solo cuando el archivo marca la celda con el estilo
+`quotePrefix`, y openpyxl escribe el apóstrofo como un carácter más del texto. Se
+acepta el costo estético —poner la marca a mano obligaría a adivinar si un
+apóstrofo inicial es nuestro o del dato, y un apellido como `'Ndiaye` perdería el
+suyo—, pero el comentario ya no dice lo contrario.
+
+### Verificado sin hallazgo en esta pasada
+
+- **La neutralización es correcta y de sobra:** openpyxl marca fórmula solo con
+  `=`; `+ - @ 	 ` ya son inertes en xlsx. Los proxies de traducción se
+  normalizan antes de comparar, y `bool` se evalúa antes que `int`.
+- **El pie del PDF no es un hueco:** `canvas.drawString` no interpreta marcado,
+  y ReportLab escapa por su cuenta los metadatos del documento.
+- **`_sheet_title`** no puede producir un nombre de hoja inválido ni vacío con
+  ninguna entrada alcanzable.
+- **`default_if_none` en la plantilla** no cambia nada del escapado: ninguno de
+  los dos filtros marca su salida como segura.
+- **`uploadable_types_for`** se impone en el servidor: el `queryset` del campo
+  rechaza cualquier `pk` ajeno, y la persona se toma de la URL, no del POST.
+
 ---
 
 ## Decisión pendiente del negocio

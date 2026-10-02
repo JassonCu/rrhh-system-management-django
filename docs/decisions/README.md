@@ -13,7 +13,7 @@ Los ADR son inmutables: no se editan para cambiar de opinión. Se marcan como
 
 Estado: `Propuesto` · `Aceptado` · `Diferido` · `Rechazado` · `Sustituido`.
 
-**Veintiuno aceptados.** Los `Propuesto` corresponden a
+**Veintidós aceptados.** Los `Propuesto` corresponden a
 decisiones que se tomarán al abrir su fase: escribirlos antes sería inventar el
 contexto.
 
@@ -42,6 +42,7 @@ contexto.
 | **[021](ADR-021-reglas-de-asistencia.md)** | Asistencia: tolerancia por jornada, horas extra por aprobación y sin geolocalización | **Aceptado** | 5 | Reglas de negocio con impacto en el esquema y en la clasificación de los datos; el roadmap las exigía antes de construir la fase |
 | **[022](ADR-022-reglas-de-ausencias.md)** | Ausencias: devengo proporcional, aprobación que sube por el organigrama y tipos sensibles ocultos | **Aceptado** | 6 | Fija quién decide sobre quién y qué ve el equipo de una ausencia médica |
 | **[023](ADR-023-expediente-documental.md)** | Expediente: archivo privado, nombre generado y archivado en vez de borrado | **Aceptado** | 7 | Decide dónde viven los archivos y quién puede hacerlos desaparecer; cambiar cualquiera de las dos cosas después es caro |
+| **[024](ADR-024-los-reportes-describen-un-periodo.md)** | Los reportes describen un período, no el día en que se ejecutan | **Aceptado** | Reportes | Fija a qué fecha se lee cada columna y por qué el alcance es la excepción; leerlo al revés convierte un reporte histórico en una fuga de datos |
 
 ### Candidatos que **no** llevan ADR
 

@@ -73,8 +73,9 @@ El envío y la aprobación bloqueaban solo **su** solicitud. Dos aprobaciones
 simultáneas de solicitudes distintas de la misma persona leían el mismo saldo y
 podían dejarlo negativo (RN-43); dos envíos simultáneos, saltarse H-2.
 
-**Corrección:** `_lock_requests_of` bloquea todas las solicitudes de la persona
+**Corrección:** `_lock_leave_of` bloquea todas las solicitudes de la persona
 antes de leer calendario o saldo. En SQLite es inocuo; en PostgreSQL serializa.
+Ver el anexo: el bloqueo estaba incompleto.
 
 ### H-4 — Las escrituras masivas saltaban el libro append-only · **Media** · corregido
 
@@ -174,3 +175,55 @@ deja constancia de cuántos días tarde se registró.
 | Caducidad de saldos (`EXPIRY`) | Prevista en el diseño; ninguna política la exige hoy |
 | Códigos de activación y alta por lotes | Separados de esta fase (ADR-022 §4); siguen pendientes |
 | `MINIMUM_MONTHLY_SALARY` y el algoritmo del NIT | Heredados; siguen siendo bloqueantes |
+
+---
+
+## Anexo — segunda revisión (1 de octubre de 2026)
+
+Revisión de seguimiento sobre los cambios que siguieron a esta fase, con el foco
+en las correcciones de RN-43 y del devengo.
+
+### A-1 — El candado de H-3 podía no bloquear nada · **Media** · corregido
+
+`_lock_requests_of` tomaba `SELECT ... FOR UPDATE` sobre **las solicitudes** de
+la persona. Para enviar y aprobar eso basta, porque la solicitud en cuestión
+siempre está en el conjunto. Pero `adjust_balance` —que desde esta revisión
+también toma el candado— no apunta a ninguna solicitud, y un `FOR UPDATE` sobre
+un conjunto vacío no bloquea nada: con alguien que todavía no tiene solicitudes,
+el candado no existía.
+
+Secuencia concreta, en PostgreSQL y `READ COMMITTED`: RRHH ajusta −5 y no ha
+confirmado; la persona envía una solicitud de 5 días de un tipo que no admite
+saldo negativo; el chequeo de RN-43 lee el saldo **sin** ver el ajuste, da 0 y
+pasa; ambas confirman y el saldo queda en −5. La defensa que ADR-015 nombra no
+hacía nada, que es peor que no tenerla: la regla parecía cubierta.
+
+**Corrección:** `_lock_leave_of` bloquea primero la **ficha** de la persona
+—la única fila que siempre existe— y después sus solicitudes. Como las tres
+operaciones que mueven el saldo pasan por el mismo ayudante, un solo cambio
+cubre enviar, aprobar y ajustar, y además cierra el caso general de «entró una
+solicitud nueva después de tomar el candado». El bloqueo de la ficha lo expone
+`employees.services.lock_employee`: la tabla es de esa app y ninguna otra
+consulta su modelo (ADR-001).
+
+**Pruebas:** `apps/leave/tests/test_locking.py`. En SQLite solo puede verificarse
+que la consulta se hace sobre la fila correcta —el motor no soporta `FOR UPDATE`
+y Django omite la cláusula—; el job de PostgreSQL del CI comprueba el candado.
+
+### Lo que se revisó y se sostiene
+
+- **`_approve` es el único que asienta consumo**, y el chequeo de saldo es su
+  primera instrucción: el camino de aprobación automática ya no se lo salta.
+- **El reparto mensual del devengo** no puede dar negativo ni heredar los días de
+  un mes omitido, y los doce meses suman exactamente los días anuales.
+- **El `atomic()` anidado con `IntegrityError` silenciado** tiene la forma
+  correcta —el punto de retorno se deshace antes de capturar— y no puede tapar un
+  dato inválido, porque `full_clean()` corre antes.
+- **El `monthly_accrual` eliminado** no tiene ninguna referencia viva.
+
+### Observación registrada, sin corregir
+
+`accrue_month` gana un límite inferior (la fecha de ingreso) pero no tiene
+superior: `accrue_leave --month 2030-01` devengaría meses futuros. Solo lo puede
+hacer quien ya ejecuta comandos en el servidor, así que se anota y no se trata
+como hallazgo.

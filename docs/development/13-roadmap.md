@@ -414,6 +414,8 @@ mismo código.
 | Filtros con rango acotado y departamento dentro del alcance | ✅ |
 | Exportación a Excel, auditada como `EXPORT_DATA` | ✅ |
 | PDF con QR, marca de agua de trazabilidad y auditoría de cada generación | ✅ |
+| Los reportes describen el período pedido, no el día de ejecución (ADR-024) | ✅ |
+| Rendimiento: el costo de un reporte no crece con la gente que entra en él | ✅ |
 
 **Decisiones del negocio ya tomadas:** el QR **siempre exige iniciar sesión**
 —ningún reporte es de acceso público—, el PDF generado caduca con el plazo que
@@ -429,6 +431,32 @@ confrontar.
 **Dependencias nuevas:** `openpyxl` para Excel y `reportlab` para el PDF, que
 trae generador de QR propio. Se descarta WeasyPrint porque exige librerías del
 sistema en Windows, la misma fricción que se evitó en la Fase 7.
+
+**Corregido después de la primera entrega (ADR-024):** el módulo leía el
+presente —el contrato vivo, la asignación de hoy— incluso con un rango del
+pasado, y el reporte de expedientes ignoraba el rango para elegir filas. Un
+reporte de marzo cambiaba cuando alguien renunciaba en junio o cambiaba de área
+en agosto. Ahora cada columna de estado se lee al cierre del período, el rango
+filtra en los cuatro reportes, y el **alcance** sigue resolviéndose a hoy porque
+es autorización y no descripción.
+
+**Rendimiento, corregido después:** el reporte de asistencia preguntaba día a
+día y persona a persona. Con seis personas y un mes costaba **1 682 consultas**,
+y crecía en proporción: con doscientas no se podía usar. Los cuatro reportes
+resuelven ahora en bloque —vínculos, asignaciones, jornadas, feriados, marcajes,
+incidencias y saldos, cada cosa en una consulta— y el mismo reporte cuesta **11
+consultas, las mismas con seis personas que con doscientas**. Los otros tres
+están entre 5 y 7.
+
+La red que lo sostiene es `apps/reports/tests/test_performance.py`: arma cada
+reporte con dos personas y con seis y exige **el mismo número de consultas**. No
+mide tiempo —en CI no sería fiable— sino forma: si alguien vuelve a consultar
+dentro de un bucle, la prueba lo dice, y lo dice con dos empleados en lugar de
+esperar a que se note en producción con doscientos.
+
+**Pendiente:** la pantalla de asistencia de una persona sigue calculando día a
+día y, para quien ya no trabaja aquí, da cero horas esperadas en los meses que sí
+trabajó. Es el mismo defecto que ADR-024 corrigió en los reportes, en la Fase 5.
 
 ---
 

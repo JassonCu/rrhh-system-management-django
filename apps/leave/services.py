@@ -26,6 +26,7 @@ from apps.audit.constants import AuditAction
 from apps.audit.services import record
 from apps.contracts.selectors import live_contract_of, live_contracts_on
 from apps.core.exceptions import ConflictError
+from apps.employees.services import lock_employee
 from apps.leave import selectors
 from apps.leave.constants import (
     ALLOWED_TRANSITIONS,
@@ -137,7 +138,7 @@ def submit_request(
     *, leave_request: LeaveRequest, actor, request: HttpRequest | None
 ) -> LeaveRequest:
     """Envía a aprobación. Un tipo que no la requiere se aprueba en el acto."""
-    _lock_requests_of(leave_request.employee_id)
+    _lock_leave_of(leave_request.employee_id)
     leave_request = _lock(leave_request)
     _ensure_transition(leave_request, LeaveStatus.SUBMITTED)
     _ensure_owner(leave_request, actor)
@@ -174,7 +175,7 @@ def approve_request(
     *, leave_request: LeaveRequest, actor, request: HttpRequest | None, note: str = ""
 ) -> LeaveRequest:
     """Aprueba y asienta el consumo (RN-43, RN-44, RN-46)."""
-    _lock_requests_of(leave_request.employee_id)
+    _lock_leave_of(leave_request.employee_id)
     leave_request = _lock(leave_request)
     _ensure_transition(leave_request, LeaveStatus.APPROVED)
 
@@ -345,7 +346,7 @@ def adjust_balance(
         raise ConflictError("cannot_adjust_own_balance")
     # Un ajuste mueve el mismo saldo que una aprobación: se serializa con ella,
     # o una resta simultánea deja el saldo negativo sin que nadie lo vea.
-    _lock_requests_of(employee.pk)
+    _lock_leave_of(employee.pk)
     note = (note or "").strip()
     if not note:
         raise ConflictError("adjustment_needs_reason")
@@ -513,14 +514,26 @@ def _lock(leave_request: LeaveRequest) -> LeaveRequest:
     return LeaveRequest.objects.select_for_update().get(pk=leave_request.pk)
 
 
-def _lock_requests_of(employee_id: int) -> None:
+def _lock_leave_of(employee_id: int) -> None:
     """Serializa las operaciones que leen el calendario o el saldo de alguien.
 
     Sin este bloqueo, dos envíos simultáneos de borradores traslapados (RN-41)
     o dos aprobaciones simultáneas contra el mismo saldo (RN-43) pasarían cada
     una su chequeo sin ver a la otra. En SQLite es inocuo; en PostgreSQL toma
-    un bloqueo de fila por solicitud de la persona.
+    bloqueos de fila.
+
+    **Primero la fila de la persona, y por eso existe esta línea:** un ajuste de
+    saldo no apunta a ninguna solicitud, así que si la persona todavía no tiene
+    ninguna, el bloqueo sobre las solicitudes es un conjunto vacío y no bloquea
+    nada. El candado parecía estar y no estaba: un ajuste de -5 sin confirmar y
+    una aprobación simultánea dejaban el saldo en negativo en un tipo que no lo
+    admite (docs/security/revision-fase-6.md, anexo). La ficha es la única fila
+    que siempre existe, así que es el punto de encuentro.
+
+    Después, las solicitudes: no hace falta para la exclusión mutua, pero deja
+    bloqueado lo que estas operaciones van a reescribir.
     """
+    lock_employee(employee_id)
     list(
         LeaveRequest.objects.select_for_update()
         .filter(employee_id=employee_id)

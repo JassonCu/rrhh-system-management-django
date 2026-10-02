@@ -8,8 +8,9 @@ regla de alcance, cambia en un solo sitio.
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import dataclass, field
 
-from django.db.models import Q, QuerySet
+from django.db.models import Count, Q, QuerySet
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
@@ -21,7 +22,7 @@ from apps.attendance.models import (
     WorkSchedule,
     WorkScheduleDay,
 )
-from apps.contracts.selectors import live_contract_of
+from apps.contracts.selectors import contract_spans, live_contract_of
 from apps.core.models import Holiday
 from apps.employees.selectors import employees_visible_for
 
@@ -142,6 +143,155 @@ def period_summary(employee, start: dt.date, end: dt.date) -> list[dict]:
     """Resumen día a día de un período. Es la base del reporte de la Fase 5."""
     days = (end - start).days
     return [day_summary(employee, start + dt.timedelta(days=offset)) for offset in range(days + 1)]
+
+
+# --------------------------------------------------------------------------- #
+# Totales de un período, en bloque
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class PeriodTotals:
+    """Lo esperado, lo trabajado y las incidencias de una persona en un rango.
+
+    En **minutos**: redondear a horas es decisión de quien presenta, no de quien
+    calcula, y sumar horas ya redondeadas no cuadra con sus propias filas.
+    """
+
+    expected_minutes: int = 0
+    worked_minutes: int = 0
+    #: Incidencias **sin resolver**, por tipo. Una justificada no se cuenta: la
+    #: falta que abre una incapacidad aprobada después del cierre dejaría el
+    #: mismo reporte distinto según el orden en que pasaron las cosas.
+    incidents: dict[str, int] = field(default_factory=dict)
+
+    def count(self, incident_type: str) -> int:
+        return self.incidents.get(incident_type, 0)
+
+
+def period_totals(employee_ids, start: dt.date, end: dt.date) -> dict[int, PeriodTotals]:
+    """Totales de asistencia de **varias** personas en un rango, en pocas consultas.
+
+    `period_summary` responde día a día y para una persona: es lo que necesita la
+    pantalla de un día, y es lo que un reporte de cien personas por un mes no
+    puede pagar —cada día costaba media docena de consultas, y hay que multiplicar
+    por persona y por día—. Aquí se trae todo de una vez y el calendario se
+    recorre en memoria: el costo deja de crecer con la gente.
+
+    Lo esperado se calcula con el contrato y la jornada **de cada día**, no con
+    los de hoy: un reporte describe su período (ADR-024). Por eso alguien que ya
+    no trabaja aquí sigue teniendo horas esperadas en los meses que trabajó.
+
+    No devuelve marcajes ni el segmento abierto: un reporte de período no los usa,
+    y traerlos era la mitad del costo.
+    """
+    totals = {employee_id: PeriodTotals() for employee_id in employee_ids}
+    if not totals or end < start:
+        return totals
+
+    spans = contract_spans(totals.keys(), start=start, end=end)
+    schedules = _schedule_spans([span.contract_id for group in spans.values() for span in group])
+    holidays = _holidays_between(
+        {span.company_id for group in spans.values() for span in group}, start, end
+    )
+
+    for employee_id, group in spans.items():
+        for day in _days_between(start, end):
+            span = next((candidate for candidate in group if candidate.covers(day)), None)
+            if span is None or (span.company_id, day) in holidays:
+                continue
+            totals[employee_id].expected_minutes += _scheduled_minutes(
+                schedules.get(span.contract_id, ()), day
+            )
+
+    for employee_id, minutes in _worked_between(totals.keys(), start, end).items():
+        totals[employee_id].worked_minutes = minutes
+
+    for (employee_id, incident_type), count in _incidents_between(
+        totals.keys(), start, end
+    ).items():
+        totals[employee_id].incidents[incident_type] = count
+
+    return totals
+
+
+def _days_between(start: dt.date, end: dt.date):
+    for offset in range((end - start).days + 1):
+        yield start + dt.timedelta(days=offset)
+
+
+def _schedule_spans(contract_ids) -> dict[int, list[tuple]]:
+    """Jornadas vigentes de esos contratos, como intervalos con sus minutos.
+
+    Se guarda `{día de la semana: minutos}` en lugar de la jornada: el bucle solo
+    pregunta eso, y resolverlo una vez por jornada evita repetirlo por día.
+    """
+    spans: dict[int, list[tuple]] = {}
+    if not contract_ids:
+        return spans
+    assignments = ScheduleAssignment.objects.filter(
+        contract_id__in=set(contract_ids)
+    ).prefetch_related("work_schedule__days")
+    minutes_by_schedule: dict[int, dict[int, int]] = {}
+    for assignment in assignments:
+        schedule_id = assignment.work_schedule_id
+        if schedule_id not in minutes_by_schedule:
+            minutes_by_schedule[schedule_id] = {
+                day.weekday: day.expected_minutes for day in assignment.work_schedule.days.all()
+            }
+        spans.setdefault(assignment.contract_id, []).append(
+            (assignment.start_date, assignment.end_date, minutes_by_schedule[schedule_id])
+        )
+    return spans
+
+
+def _scheduled_minutes(spans, day: dt.date) -> int:
+    for start_date, end_date, minutes in spans:
+        if start_date <= day and (end_date is None or day <= end_date):
+            return minutes.get(day.weekday(), 0)
+    return 0
+
+
+def _holidays_between(company_ids, start: dt.date, end: dt.date) -> set[tuple[int, dt.date]]:
+    if not company_ids:
+        return set()
+    return set(
+        Holiday.objects.filter(
+            company_id__in=company_ids, date__gte=start, date__lte=end
+        ).values_list("company_id", "date")
+    )
+
+
+def _worked_between(employee_ids, start: dt.date, end: dt.date) -> dict[int, int]:
+    """Minutos trabajados por persona. Se suman aquí y no en SQL a propósito.
+
+    `AttendanceEntry.minutes` es una propiedad: la resta de dos marcas de tiempo.
+    Repetirla en SQL sería una segunda definición de «cuánto trabajó», que es
+    justo la clase de duplicado que se paga cuando una de las dos cambia.
+    """
+    worked: dict[int, int] = {}
+    rows = AttendanceEntry.objects.filter(
+        employee_id__in=employee_ids,
+        work_date__gte=start,
+        work_date__lte=end,
+        check_out_at__isnull=False,
+    ).values_list("employee_id", "check_in_at", "check_out_at")
+    for employee_id, check_in, check_out in rows:
+        minutes = int((check_out - check_in).total_seconds() // 60)
+        worked[employee_id] = worked.get(employee_id, 0) + minutes
+    return worked
+
+
+def _incidents_between(employee_ids, start: dt.date, end: dt.date) -> dict[tuple[int, str], int]:
+    rows = (
+        AttendanceIncident.objects.filter(
+            employee_id__in=employee_ids, work_date__gte=start, work_date__lte=end
+        )
+        .exclude(status=IncidentStatus.JUSTIFIED)
+        .values_list("employee_id", "incident_type")
+        .annotate(total=Count("id"))
+    )
+    return {(employee_id, incident_type): total for employee_id, incident_type, total in rows}
 
 
 def schedules_visible_for(user) -> QuerySet[WorkSchedule]:

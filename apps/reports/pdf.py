@@ -98,7 +98,10 @@ def build_pdf(
 
 
 def _table(result: ReportResult, rows: list[dict], cell_style: ParagraphStyle) -> Table:
-    header = [Paragraph(f"<b>{column.label}</b>", cell_style) for column in result.columns]
+    # Los encabezados de hoy son literales traducidos, pero pasan por el mismo
+    # escape que las celdas: la columna que algún día venga de un dato no tiene
+    # por qué acordarse de esto.
+    header = [Paragraph(f"<b>{_text(column.label)}</b>", cell_style) for column in result.columns]
     body = [
         [Paragraph(_text(row.get(column.key)), cell_style) for column in result.columns]
         for row in rows

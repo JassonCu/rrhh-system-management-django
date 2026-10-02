@@ -57,13 +57,13 @@ REPORTS: dict[str, ReportSpec] = {
     "headcount": ReportSpec(
         slug="headcount",
         title=_("Headcount and contracts"),
-        description=_("Active people, their contract and what expires in the period."),
+        description=_("People employed in the period, their contract and what expires."),
         permission="employees.view_employee",
     ),
     "documents": ReportSpec(
         slug="documents",
         title=_("Files and expiries"),
-        description=_("Documents on file and those expiring in the period."),
+        description=_("Documents valid in the period and those expiring in it."),
         permission="documents.view_employeedocument",
     ),
 }

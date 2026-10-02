@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-from django.db.models import QuerySet
+from django.db.models import Q, QuerySet
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
@@ -77,6 +77,25 @@ def uploadable_types_for(user, employee) -> QuerySet[DocumentType]:
     # Nunca un tipo confidencial: la persona no podría volver a abrirlo, y el
     # expediente reservado lo arma RRHH (§J.2).
     return types.filter(employee_can_upload=True).exclude(is_sensitive=True)
+
+
+def documents_in_period(
+    user, *, date_from: dt.date, date_to: dt.date
+) -> QuerySet[EmployeeDocument]:
+    """Documentos cuya **vigencia** toca el período.
+
+    Filtra por las fechas del documento, no por cuándo se cargó: lo que interesa
+    de un período es qué estaba vigente y qué venció en él, no qué se subió. Un
+    documento emitido después del cierre todavía no existía para ese período; uno
+    que venció antes del inicio ya no servía en él.
+
+    Un documento **sin fechas** entra siempre: no hay por dónde filtrarlo y no
+    caduca —un diploma, una constancia—, así que esconderlo sería peor.
+    """
+    return documents_visible_for(user).filter(
+        Q(issued_on__isnull=True) | Q(issued_on__lte=date_to),
+        Q(expires_on__isnull=True) | Q(expires_on__gte=date_from),
+    )
 
 
 def expiring_soon(user, *, days: int = EXPIRY_WARNING_DAYS) -> QuerySet[EmployeeDocument]:

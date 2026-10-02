@@ -148,6 +148,26 @@ def balance_for(employee, leave_type: LeaveType) -> Decimal:
     return total["total"] or Decimal("0")
 
 
+def balances_of(employee_ids) -> dict[tuple[int, int], Decimal]:
+    """Saldo de **varias** personas por tipo, en una sola consulta.
+
+    Versión en bloque de `balance_for`, para los reportes: un saldo es la suma del
+    libro (ADR-015), y preguntarlo de a uno cuesta una consulta por persona y
+    tipo. La clave es `(persona, tipo)`; lo que no aparece es cero.
+    """
+    if not employee_ids:
+        return {}
+    rows = (
+        LeaveLedgerEntry.objects.filter(employee_id__in=employee_ids)
+        .values_list("employee_id", "leave_type_id")
+        .annotate(total=Sum("days"))
+    )
+    return {
+        (employee_id, leave_type_id): total or Decimal("0")
+        for employee_id, leave_type_id, total in rows
+    }
+
+
 def pending_days_for(employee, leave_type: LeaveType, *, exclude=None) -> Decimal:
     """Días ya comprometidos en solicitudes enviadas y aún sin decidir.
 

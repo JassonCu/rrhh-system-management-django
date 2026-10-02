@@ -8,6 +8,13 @@ saltaría esa regla y enseñaría lo que la pantalla esconde.
 Por eso un reporte de asistencia pedido por una jefatura trae a su equipo, y el
 mismo reporte pedido por RRHH trae a toda la organización, sin una sola línea
 de código que lo distinga.
+
+**Regla del período (ADR-024):** un reporte describe el período que se le pide,
+no el día en que se ejecuta. Las columnas de estado —contrato, puesto, situación
+del vínculo, departamento— se leen al **cierre** del período, o el último día del
+vínculo si terminó dentro de él. El **alcance** es la excepción y se resuelve a
+hoy: quién puede ver a quién es una decisión de autorización (ADR-005), no una
+descripción del pasado.
 """
 
 from __future__ import annotations
@@ -17,10 +24,11 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from django.utils import timezone
 from django.utils.translation import gettext as _
 
 from apps.attendance import selectors as attendance_selectors
-from apps.attendance.constants import IncidentStatus, IncidentType
+from apps.attendance.constants import IncidentType
 from apps.contracts import selectors as contract_selectors
 from apps.documents import selectors as document_selectors
 from apps.employees.selectors import employees_visible_for
@@ -69,44 +77,125 @@ class Filters:
         return f"{text} · {self.department}" if self.department else text
 
 
-def _people(user, filters: Filters):
-    """Personas al alcance, acotadas por departamento si se pidió.
+@dataclass(frozen=True)
+class PersonInPeriod:
+    """Una persona del reporte, con el vínculo que describe el período pedido.
 
-    El departamento filtra **dentro** del alcance: nunca lo amplía.
+    `on` es la fecha a la que se leen sus datos de estado: el cierre del período,
+    o el último día del vínculo si terminó dentro de él. Se calcula **una vez** y
+    viaja con la persona, para que dos columnas de la misma fila no se contesten
+    a fechas distintas.
+
+    `span` es el vínculo como intervalo, no el contrato completo: lo que el
+    reporte necesita de él son fechas y empresa. Cuando hace falta el contrato
+    —para imprimir su tipo— se trae con `contract`, y se trae de la lista que ya
+    está en memoria.
     """
-    people = employees_visible_for(user).select_related("person")
-    if filters.department is not None:
-        visible = [
-            employee for employee in people if _department_of(employee) == filters.department.pk
-        ]
-        return visible
-    return list(people)
+
+    employee: Any
+    span: Any
+    on: dt.date
+    assignment: Any = None
+
+    @property
+    def was_employed(self) -> bool:
+        """Si hubo vínculo en el período. Sin él, no hay nada que contar."""
+        return self.span is not None
+
+    @property
+    def department_id(self) -> int | None:
+        return self.assignment.position.department_id if self.assignment else None
+
+    @property
+    def position_title(self) -> str:
+        return self.assignment.position.title if self.assignment else "—"
 
 
-def _department_of(employee) -> int | None:
-    contract = contract_selectors.live_contract_of(employee.pk)
-    if contract is None:
+def _people(user, filters: Filters) -> list[PersonInPeriod]:
+    """Personas al alcance, con su vínculo del período, acotadas por departamento.
+
+    El departamento filtra **dentro** del alcance: nunca lo amplía. Y se lee al
+    cierre del período, no hoy: con el de hoy, un reporte de marzo cambia de
+    contenido cuando alguien cambia de área en agosto.
+
+    Todo se resuelve en bloque —vínculos y asignaciones en dos consultas, no dos
+    por persona—: un reporte cuyo costo crece con la gente es un reporte que deja
+    de servir justo cuando hay gente.
+    """
+    employees = list(employees_visible_for(user).select_related("person"))
+    spans = contract_selectors.contract_spans(
+        [employee.pk for employee in employees], start=filters.date_from, end=filters.date_to
+    )
+    assignments = contract_selectors.primary_assignments_in(
+        [span.contract_id for group in spans.values() for span in group],
+        start=filters.date_from,
+        end=filters.date_to,
+    )
+
+    people: list[PersonInPeriod] = []
+    for employee in employees:
+        person = _in_period(employee, spans.get(employee.pk, ()), assignments, filters)
+        if filters.department is not None and person.department_id != filters.department.pk:
+            continue
+        people.append(person)
+    return people
+
+
+def _in_period(employee, spans, assignments, filters: Filters) -> PersonInPeriod:
+    """Resuelve el vínculo que describe el período y la fecha a la que preguntarle.
+
+    Primero el contrato que cubría el **cierre**. Si no hay —el vínculo terminó
+    dentro del período—, el último que lo tocó, y la foto se toma su último día:
+    es lo último que hubo que contar de esa persona.
+    """
+    span = next((candidate for candidate in spans if candidate.covers(filters.date_to)), None)
+    on = filters.date_to
+    if span is None:
+        # Las listas vienen de la más reciente a la más antigua.
+        span = next(iter(spans), None)
+        if span is not None:
+            on = span.end or filters.date_to
+    return PersonInPeriod(
+        employee=employee,
+        span=span,
+        on=on,
+        assignment=_assignment_at(assignments, span, on),
+    )
+
+
+def _assignment_at(assignments, span, on: dt.date):
+    if span is None:
         return None
-    assignment = contract_selectors.current_primary_assignment(contract)
-    return assignment.position.department_id if assignment else None
+    return next(
+        (
+            assignment
+            for assignment in assignments.get(span.contract_id, ())
+            if assignment.covers(on)
+        ),
+        None,
+    )
+
+
+def _status_at(person: PersonInPeriod, contract) -> str:
+    """Situación del vínculo a la fecha del reporte, no la de hoy.
+
+    El estado laboral de la ficha está materializado y **no tiene historia**
+    (ADR-012): dice lo que pasa hoy. De un período solo puede afirmarse algo más
+    modesto: si el vínculo seguía vivo esa fecha, o si ya había terminado y cómo.
+    Cuando el cierre del período es hoy —el caso normal— la fecha coincide y el
+    estado del contrato es el bueno.
+    """
+    end = person.span.end
+    if end is not None and end <= person.on:
+        return contract.get_status_display()
+    if person.on >= timezone.localdate():
+        return contract.get_status_display()
+    # Vivo esa fecha. No puede decirse más: la suspensión tampoco tiene historia.
+    return _("Active")
 
 
 def _minutes_to_hours(minutes: int) -> Decimal:
     return (Decimal(minutes) / Decimal(60)).quantize(Decimal("0.01"))
-
-
-def _count(incidents, incident_type: str) -> int:
-    """Cuenta incidencias **sin resolver**.
-
-    Una falta que alguien justificó —por ejemplo, la que abre una incapacidad
-    aprobada después del cierre— dejaría el mismo reporte distinto según el
-    orden en que ocurrieron las cosas.
-    """
-    return sum(
-        1
-        for incident in incidents
-        if incident.incident_type == incident_type and incident.status != IncidentStatus.JUSTIFIED
-    )
 
 
 # --------------------------------------------------------------------------- #
@@ -124,18 +213,22 @@ def attendance_report(user, filters: Filters) -> ReportResult:
         Column("late", _("Late arrivals"), numeric=True),
         Column("absences", _("Absences"), numeric=True),
     ]
+    people = _people(user, filters)
+    totals_by_employee = attendance_selectors.period_totals(
+        [person.employee.pk for person in people], filters.date_from, filters.date_to
+    )
+
     rows: list[dict[str, Any]] = []
     # Los totales se acumulan en **minutos** y se convierten una sola vez al
     # final: sumar horas ya redondeadas hace que el pie de la tabla no cuadre
     # con sus propias filas.
     expected_total = worked_total = 0
-    for employee in _people(user, filters):
-        days = attendance_selectors.period_summary(employee, filters.date_from, filters.date_to)
-        expected = sum(day["expected_minutes"] for day in days)
-        worked = sum(day["worked_minutes"] for day in days)
+    for person in people:
+        employee = person.employee
+        summary = totals_by_employee[employee.pk]
+        expected, worked = summary.expected_minutes, summary.worked_minutes
         expected_total += expected
         worked_total += worked
-        incidents = [incident for day in days for incident in day["incidents"]]
         rows.append(
             {
                 "employee_code": employee.employee_code,
@@ -143,8 +236,8 @@ def attendance_report(user, filters: Filters) -> ReportResult:
                 "expected_hours": _minutes_to_hours(expected),
                 "worked_hours": _minutes_to_hours(worked),
                 "balance_hours": _minutes_to_hours(worked - expected),
-                "late": _count(incidents, IncidentType.LATE),
-                "absences": _count(incidents, IncidentType.ABSENCE),
+                "late": summary.count(IncidentType.LATE),
+                "absences": summary.count(IncidentType.ABSENCE),
             }
         )
 
@@ -174,7 +267,9 @@ def leave_report(user, filters: Filters) -> ReportResult:
         Column("status", _("Status")),
         Column("balance", _("Balance today"), numeric=True),
     ]
-    people = {employee.pk: employee for employee in _people(user, filters)}
+    # Aquí no se exige vínculo en el período: lo que se lista son las solicitudes
+    # que caen en él, y una solicitud es por sí misma la prueba de que lo hubo.
+    people = {person.employee.pk: person.employee for person in _people(user, filters)}
     requests = (
         leave_selectors.requests_visible_for(user)
         .filter(
@@ -185,12 +280,9 @@ def leave_report(user, filters: Filters) -> ReportResult:
         .order_by("employee__person__last_name", "start_date")
     )
 
-    balances: dict[tuple[int, int], Decimal] = {}
+    balances = leave_selectors.balances_of(people.keys())
     rows: list[dict[str, Any]] = []
     for item in requests:
-        key = (item.employee_id, item.leave_type_id)
-        if key not in balances:
-            balances[key] = leave_selectors.balance_for(item.employee, item.leave_type)
         rows.append(
             {
                 "employee_code": item.employee.employee_code,
@@ -200,7 +292,7 @@ def leave_report(user, filters: Filters) -> ReportResult:
                 "end_date": item.end_date,
                 "working_days": item.working_days,
                 "status": item.get_status_display(),
-                "balance": balances[key],
+                "balance": balances.get((item.employee_id, item.leave_type_id), Decimal("0")),
             }
         )
 
@@ -214,8 +306,15 @@ def leave_report(user, filters: Filters) -> ReportResult:
 
 
 def headcount_report(user, filters: Filters) -> ReportResult:
-    """Plantilla con su contrato. **Sin importes**: el salario tiene su propio
-    permiso y un reporte no es la puerta de atrás para verlo (§J.2)."""
+    """Plantilla **del período** con su contrato de entonces.
+
+    Quien no tuvo vínculo en el período no aparece: no estaba en la plantilla. Un
+    contrato en borrador tampoco cuenta —nadie está contratado por un borrador—;
+    los borradores pendientes se ven en Contratos, que es su sitio.
+
+    **Sin importes**: el salario tiene su propio permiso y un reporte no es la
+    puerta de atrás para verlo (§J.2).
+    """
     columns = [
         Column("employee_code", _("Code")),
         Column("employee", _("Employee")),
@@ -226,20 +325,26 @@ def headcount_report(user, filters: Filters) -> ReportResult:
         Column("contract_end", _("Contract end")),
         Column("position", _("Position")),
     ]
+    people = [person for person in _people(user, filters) if person.was_employed]
+    # El tipo de contrato es lo único que hay que leer del contrato en sí: se
+    # traen todos de una vez, no uno por fila.
+    contracts = contract_selectors.contracts_by_id([person.span.contract_id for person in people])
+
     rows: list[dict[str, Any]] = []
-    for employee in _people(user, filters):
-        contract = contract_selectors.live_contract_of(employee.pk)
-        assignment = contract_selectors.current_primary_assignment(contract) if contract else None
+    for person in people:
+        contract = contracts[person.span.contract_id]
         rows.append(
             {
-                "employee_code": employee.employee_code,
-                "employee": employee.person.full_name,
-                "hire_date": employee.hire_date,
-                "status": employee.get_employment_status_display(),
-                "contract_type": contract.get_contract_type_display() if contract else "—",
-                "contract_start": contract.start_date if contract else None,
-                "contract_end": contract.end_date if contract else None,
-                "position": assignment.position.title if assignment else "—",
+                "employee_code": person.employee.employee_code,
+                "employee": person.employee.person.full_name,
+                "hire_date": person.employee.hire_date,
+                "status": _status_at(person, contract),
+                "contract_type": contract.get_contract_type_display(),
+                "contract_start": person.span.start,
+                # El fin que importa es el **efectivo**: una baja anticipada
+                # termina el vínculo aunque el plazo pactado dijera otra cosa.
+                "contract_end": person.span.end,
+                "position": person.position_title,
             }
         )
 
@@ -261,8 +366,15 @@ def headcount_report(user, filters: Filters) -> ReportResult:
 
 
 def documents_report(user, filters: Filters) -> ReportResult:
-    """Qué hay en cada expediente y qué vence. **No** revela el contenido de un
-    documento confidencial: solo que existe, igual que la ficha (ADR-023)."""
+    """Qué hay en cada expediente y qué vence **en el período pedido**.
+
+    El rango filtra por vigencia, no por fecha de carga: entra el documento cuya
+    vigencia toca el período. Un documento sin fechas no tiene por dónde
+    filtrarse y entra siempre: un diploma no caduca.
+
+    **No** revela el contenido de un documento confidencial: solo que existe,
+    igual que la ficha (ADR-023).
+    """
     columns = [
         Column("employee_code", _("Code")),
         Column("employee", _("Employee")),
@@ -272,9 +384,11 @@ def documents_report(user, filters: Filters) -> ReportResult:
         Column("expires_on", _("Expires")),
         Column("state", _("Status")),
     ]
-    people = {employee.pk for employee in _people(user, filters)}
+    people = {person.employee.pk for person in _people(user, filters)}
     documents = (
-        document_selectors.documents_visible_for(user)
+        document_selectors.documents_in_period(
+            user, date_from=filters.date_from, date_to=filters.date_to
+        )
         .filter(employee__in=people)
         .order_by("employee__person__last_name", "expires_on")
     )
