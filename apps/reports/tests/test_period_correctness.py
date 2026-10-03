@@ -47,6 +47,12 @@ def _row_of(result, employee):
     )
 
 
+def _upload_file(tag: str) -> SimpleUploadedFile:
+    """Un archivo distinto por documento: el expediente rechaza el mismo contenido
+    dos veces en el mismo tipo, y aquí no se prueba eso."""
+    return SimpleUploadedFile("doc.pdf", PDF_BYTES + tag.encode(), content_type="application/pdf")
+
+
 # --- El contrato del período, no el de hoy ----------------------------------- #
 
 
@@ -93,6 +99,11 @@ def test_a_relationship_that_ended_inside_the_period_is_read_at_its_last_day(hr,
     assert row is not None
     assert row["contract_end"] == dt.date(2025, 3, 5)
     assert row["status"] == "Dado de baja"
+    # El puesto es lo que demuestra **a qué fecha** se leyó la fila: la baja cierra
+    # la asignación ese día, así que preguntarle al cierre del período (el 7) la
+    # dejaría sin puesto. Sin esta aserción la prueba pasa igual si la fecha se
+    # queda en el cierre, y entonces no prueba lo que dice su nombre.
+    assert row["position"] == "Desarrollador II"
 
 
 def test_someone_hired_after_the_period_is_not_in_its_headcount(hr, working) -> None:
@@ -210,6 +221,126 @@ def test_the_scope_is_still_resolved_today(
     assert employee.employee_code not in codes
 
 
+def test_a_rehire_inside_the_period_does_not_erase_the_termination(
+    hr, working, hire, other_position
+) -> None:
+    """Dos vínculos en el período son dos filas, y la baja de en medio se cuenta.
+
+    Antes se elegía **un** vínculo —el del cierre— y se descartaba el resto: la
+    baja del 4 de marzo desaparecía del reporte de marzo y el pie decía «0 por
+    terminar». Es justo lo que ADR-024 dice que no debe pasar.
+    """
+    employee = working()
+    contract_services.terminate_contract(
+        contract=contract_selectors.live_contract_of(employee.pk),
+        termination_date=dt.date(2025, 3, 4),
+        reason=TerminationReason.RESIGNATION,
+        actor=None,
+        request=None,
+    )
+    hire(employee=employee, start=dt.date(2025, 3, 6), on_position=other_position)
+
+    result = services.build(slug="headcount", user=hr, filters=MARCH)
+
+    rows = [row for row in result.rows if row["employee_code"] == employee.employee_code]
+    assert len(rows) == 2, "hubo dos vínculos en el período: hay dos cosas que contar"
+    assert {row["contract_end"] for row in rows} == {dt.date(2025, 3, 4), None}
+    assert result.totals["contract_end"] == "1 por terminar"
+    # Una persona, dos vínculos: el conteo de personas no se duplica.
+    assert result.totals["employee_code"] == "1 persona"
+    # Y cada fila lleva el puesto de **su** vínculo: el del primero se leyó el día
+    # de la baja, el del segundo al cierre del período.
+    puestos = {row["contract_end"]: row["position"] for row in rows}
+    assert puestos == {dt.date(2025, 3, 4): "Desarrollador II", None: "Arquitecto"}
+
+
+def test_a_fixed_term_that_ran_out_inside_the_period_reads_as_expired(hr, hire) -> None:
+    """El estado sale de los hechos, no de si ya corrió el comando de vencimiento.
+
+    `expire_contracts` marca el contrato como vencido cuando pasa su plazo. Si el
+    reporte leía el estado materializado, el mismo período daba «Activo» antes de
+    que el comando corriera y «Vencido» después, sin que cambiara ningún hecho.
+    """
+    contract = hire(
+        start=dt.date(2025, 1, 1), contract_type="FIXED_TERM", end_date=dt.date(2025, 3, 5)
+    )
+    assert contract.status == "ACTIVE", "el escenario necesita que el comando no haya corrido"
+
+    result = services.build(slug="headcount", user=hr, filters=MARCH)
+
+    row = _row_of(result, contract.employee)
+    assert row is not None
+    assert row["contract_end"] == dt.date(2025, 3, 5)
+    assert row["status"] == "Vencido"
+
+
+def test_the_attendance_report_leaves_out_who_had_no_relationship(hr, working) -> None:
+    """Una fila de ceros sobre alguien que no estaba no es un dato: es ruido.
+
+    Y además ocupa sitio: las filas se recortan en un tope, así que el ruido puede
+    desplazar a quien sí tiene datos.
+    """
+    past = working()
+    future = working(start=dt.date(2026, 9, 1))
+
+    result = services.build(slug="attendance", user=hr, filters=MARCH)
+
+    codes = [row["employee_code"] for row in result.rows]
+    assert past.employee_code in codes
+    assert future.employee_code not in codes
+
+
+def test_the_department_filter_does_not_change_who_counts_as_present(
+    hr, working, department
+) -> None:
+    """Filtrar por área no debe cambiar **el criterio** de quién entra al reporte.
+
+    Quien no tiene asignación en el período no tiene departamento, así que el
+    filtro lo descartaba: poner el filtro aplicaba un requisito que el reporte sin
+    filtro no aplicaba, y la lista se encogía por el motivo equivocado.
+    """
+    working()
+    working(start=dt.date(2026, 9, 1))
+
+    unfiltered = services.build(slug="attendance", user=hr, filters=MARCH)
+    filtered = services.build(
+        slug="attendance",
+        user=hr,
+        filters=Filters(date_from=MARCH.date_from, date_to=MARCH.date_to, department=department),
+    )
+
+    assert [row["employee_code"] for row in unfiltered.rows] == [
+        row["employee_code"] for row in filtered.rows
+    ]
+
+
+def test_a_document_valid_in_the_period_is_not_marked_expired_today(
+    hr, working, contract_type
+) -> None:
+    """La columna de estado se lee al cierre del período, como todo lo demás.
+
+    Un documento vigente en marzo de 2025 que venció en junio salía «vencido» en
+    el reporte de marzo, y el mismo período daba una respuesta distinta según el
+    día en que se pidiera.
+    """
+    employee = working()
+    document_services.upload_document(
+        employee=employee,
+        document_type=contract_type,
+        upload=_upload_file("vigente-en-marzo"),
+        title="Vigente en marzo, vencido hoy",
+        issued_on=dt.date(2025, 1, 1),
+        expires_on=dt.date(2025, 6, 30),
+        actor=None,
+        request=None,
+    )
+
+    result = services.build(slug="documents", user=hr, filters=MARCH)
+
+    row = next(row for row in result.rows if row["title"] == "Vigente en marzo, vencido hoy")
+    assert row["state"] == "vigente"
+
+
 # --- El rango sí filtra el expediente ---------------------------------------- #
 
 
@@ -222,15 +353,10 @@ def test_the_documents_report_filters_by_the_period(hr, working, contract_type) 
     employee = working()
 
     def _upload(title: str, *, issued=None, expires=None):
-        # Un archivo distinto en cada uno: el expediente rechaza el mismo
-        # contenido dos veces en el mismo tipo, y aquí no se prueba eso.
-        upload = SimpleUploadedFile(
-            "doc.pdf", PDF_BYTES + title.encode(), content_type="application/pdf"
-        )
         return document_services.upload_document(
             employee=employee,
             document_type=contract_type,
-            upload=upload,
+            upload=_upload_file(title),
             title=title,
             issued_on=issued,
             expires_on=expires,

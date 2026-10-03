@@ -80,8 +80,8 @@ menos, en lugar de afirmar algo falso.
    último que hubo que contar de esa persona. Una baja a mitad de marzo no la
    borra del reporte de marzo ni la deja con los datos de abril.
 3. **El contrato del período puede estar terminado o vencido hoy.** Se busca el
-   que *cubría* la fecha (`contracts.selectors.contract_covering`), no el vivo.
-   Un borrador no cubre nada: nadie está contratado por un borrador.
+   que *cubría* la fecha (`contracts.selectors.contract_spans`), no el vivo. Un
+   borrador no cubre nada: nadie está contratado por un borrador.
 4. **Quien no tuvo vínculo en el período no aparece** en la plantilla. No estaba.
    Los borradores pendientes se ven en Contratos, que es su sitio.
 5. **El rango filtra filas en todos los reportes.** En expedientes entra el
@@ -130,3 +130,63 @@ período, un ingreso posterior, un borrador, un traslado de área, el alcance de
 una jefatura y el filtro de vigencia del expediente. Cuatro de esas pruebas
 fallan si se restaura el comportamiento anterior; el resto cubre las ramas que
 solo existen con esta decisión.
+
+---
+
+## Nota de la revisión de código (1 de octubre de 2026)
+
+La decisión no cambia; lo que sigue **corrige el registro**. Una revisión de la
+implementación encontró cinco cosas que esta página afirmaba y el código no hacía,
+más dos afirmaciones de más. Todas están corregidas en el código y fijadas con
+pruebas en `apps/reports/tests/test_period_correctness.py` y
+`apps/attendance/tests/test_period_totals.py`.
+
+### Precisiones a la decisión
+
+- **Un período puede contener más de un vínculo.** El punto 2 decía que una baja a
+  mitad de marzo no se borra del reporte de marzo, y se borraba en cuanto hubiera
+  una **recontratación** en el mismo rango: se elegía un solo vínculo —el del
+  cierre— y el pie decía «0 por terminar». La plantilla lleva ahora **una fila por
+  vínculo**, y el conteo de personas cuenta personas, no filas.
+- **Lo esperado se acota también por el fin del vínculo de cada día**, no solo por
+  «qué vínculo había». `terminate_contract` cierra el salario y el puesto, pero no
+  la asignación de jornada, y `expire_contracts` solo corre cuando alguien lo
+  invoca: quien se apoye en la jornada y no en el vínculo sigue esperando trabajo
+  de alguien que ya no está. Medido en un caso real: 168 horas esperadas en lugar
+  de 80.
+- **«Ya había terminado, así» se deduce de los hechos, no del estado del
+  contrato.** Entre el día en que se acaba un plazo y el día en que pasa
+  `expire_contracts`, el contrato sigue diciendo «activo»: el punto 7 producía una
+  fila que afirmaba a la vez «activo» y «el vínculo terminó el día 5», y daba dos
+  respuestas al mismo período según si el mantenimiento ya había corrido.
+- **El punto 1 también vale para el estado de un documento.** La columna de
+  situación del expediente comparaba el vencimiento contra **hoy**, así que un
+  documento vigente en marzo de 2025 salía «vencido» en el reporte de marzo solo
+  porque caducó en junio.
+- **El punto 4 vale igual para el reporte de asistencia**, donde quien no tuvo
+  vínculo en el período aparecía con una fila de ceros. Esa fila además hacía que
+  **poner el filtro de área cambiara el criterio** de quién entra al reporte, por
+  la puerta de atrás: sin asignación no hay departamento con el que comparar.
+  Expedientes y ausencias **sí** siguen sin exigir vínculo, y es deliberado: un
+  expediente existe antes de que empiece el vínculo —alguien en proceso de alta ya
+  tiene documentos— y una solicitud de ausencia es por sí misma la prueba de que
+  hubo vínculo.
+
+### Dos afirmaciones de más
+
+- «**Un reporte del pasado deja de cambiar cuando cambia el presente**» es
+  demasiado fuerte. Vale para las fechas, no para lo que no está historiado:
+  **archivar un documento hoy lo quita del reporte de un período cerrado**, porque
+  `is_active` es un booleano sin fecha, y uno subido hoy con vigencia antigua
+  aparece en él. Se acepta —historiar el archivado es otra decisión, y la de
+  ADR-023 es que archivar corta el acceso de verdad— pero pertenece a las
+  negativas, no a las positivas.
+- El saldo del reporte de ausencias **se lee a hoy**, no al cierre del período. No
+  es un descuido: está declarado en el nombre de la columna («Saldo actual»), y el
+  libro de ADR-015 permitiría calcularlo a una fecha si alguna vez se pide.
+
+### Negativa aceptada que faltaba
+
+- **Lo que no está historiado se sigue leyendo a hoy**: el archivado de un
+  documento y el saldo de ausencias. Cada uno tiene su razón y su declaración,
+  pero el reporte no puede prometer que el pasado es inmutable mientras existan.

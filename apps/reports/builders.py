@@ -26,6 +26,7 @@ from typing import Any
 
 from django.utils import timezone
 from django.utils.translation import gettext as _
+from django.utils.translation import ngettext
 
 from apps.attendance import selectors as attendance_selectors
 from apps.attendance.constants import IncidentType
@@ -78,29 +79,21 @@ class Filters:
 
 
 @dataclass(frozen=True)
-class PersonInPeriod:
-    """Una persona del reporte, con el vínculo que describe el período pedido.
+class Spell:
+    """Un vínculo dentro del período, con la fecha a la que se le pregunta.
 
-    `on` es la fecha a la que se leen sus datos de estado: el cierre del período,
-    o el último día del vínculo si terminó dentro de él. Se calcula **una vez** y
-    viaja con la persona, para que dos columnas de la misma fila no se contesten
-    a fechas distintas.
+    `on` es esa fecha: el cierre del período o, si el vínculo terminó antes, su
+    último día. Se calcula **una vez** y viaja con el vínculo, para que dos
+    columnas de la misma fila no se contesten a fechas distintas.
 
-    `span` es el vínculo como intervalo, no el contrato completo: lo que el
-    reporte necesita de él son fechas y empresa. Cuando hace falta el contrato
-    —para imprimir su tipo— se trae con `contract`, y se trae de la lista que ya
-    está en memoria.
+    `span` es el intervalo, no el contrato completo: de él se necesitan fechas y
+    empresa. El contrato se trae aparte y en bloque, solo donde hay que imprimir
+    su tipo.
     """
 
-    employee: Any
     span: Any
     on: dt.date
     assignment: Any = None
-
-    @property
-    def was_employed(self) -> bool:
-        """Si hubo vínculo en el período. Sin él, no hay nada que contar."""
-        return self.span is not None
 
     @property
     def department_id(self) -> int | None:
@@ -109,6 +102,42 @@ class PersonInPeriod:
     @property
     def position_title(self) -> str:
         return self.assignment.position.title if self.assignment else "—"
+
+    @property
+    def ended_within(self) -> bool:
+        """Si el vínculo se acabó a más tardar en la fecha que se le pregunta."""
+        return self.span.end is not None and self.span.end <= self.on
+
+
+@dataclass(frozen=True)
+class PersonInPeriod:
+    """Una persona del reporte, con **todos** sus vínculos del período.
+
+    Son varios cuando alguien sale y vuelve a entrar dentro del mismo rango, y
+    entonces cada uno cuenta por separado: quedarse solo con el del cierre borra
+    del reporte la baja que ocurrió en medio, que es justo lo que ADR-024 dice
+    que no debe pasar.
+
+    `current` es el que describe el período —el del cierre o, si no hay, el
+    último que lo tocó—: es el que contesta «¿de qué área era esta persona?».
+    """
+
+    employee: Any
+    #: Del más reciente al más antiguo, como los entrega `contract_spans`.
+    spells: tuple[Spell, ...] = ()
+
+    @property
+    def was_employed(self) -> bool:
+        """Si hubo vínculo en el período. Sin él, no hay nada que contar."""
+        return bool(self.spells)
+
+    @property
+    def current(self) -> Spell | None:
+        return self.spells[0] if self.spells else None
+
+    @property
+    def department_id(self) -> int | None:
+        return self.current.department_id if self.current else None
 
 
 def _people(user, filters: Filters) -> list[PersonInPeriod]:
@@ -134,38 +163,32 @@ def _people(user, filters: Filters) -> list[PersonInPeriod]:
 
     people: list[PersonInPeriod] = []
     for employee in employees:
-        person = _in_period(employee, spans.get(employee.pk, ()), assignments, filters)
+        person = PersonInPeriod(
+            employee=employee,
+            spells=_spells(spans.get(employee.pk, ()), assignments, filters),
+        )
         if filters.department is not None and person.department_id != filters.department.pk:
             continue
         people.append(person)
     return people
 
 
-def _in_period(employee, spans, assignments, filters: Filters) -> PersonInPeriod:
-    """Resuelve el vínculo que describe el período y la fecha a la que preguntarle.
+def _spells(spans, assignments, filters: Filters) -> tuple[Spell, ...]:
+    """Cada vínculo del período con la fecha a la que se le pregunta.
 
-    Primero el contrato que cubría el **cierre**. Si no hay —el vínculo terminó
-    dentro del período—, el último que lo tocó, y la foto se toma su último día:
-    es lo último que hubo que contar de esa persona.
+    Al **cierre** del período el que llegue hasta ahí; a su último día el que haya
+    terminado antes, porque es lo último que hubo que contar de él.
     """
-    span = next((candidate for candidate in spans if candidate.covers(filters.date_to)), None)
-    on = filters.date_to
-    if span is None:
-        # Las listas vienen de la más reciente a la más antigua.
-        span = next(iter(spans), None)
-        if span is not None:
-            on = span.end or filters.date_to
-    return PersonInPeriod(
-        employee=employee,
-        span=span,
-        on=on,
-        assignment=_assignment_at(assignments, span, on),
-    )
+    spells = []
+    for span in spans:
+        # Si no llega al cierre, su fin no puede ser abierto: un vínculo sin fecha
+        # de fin que empezó antes del cierre lo cubre por definición.
+        on = filters.date_to if span.covers(filters.date_to) else span.end
+        spells.append(Spell(span=span, on=on, assignment=_assignment_at(assignments, span, on)))
+    return tuple(spells)
 
 
 def _assignment_at(assignments, span, on: dt.date):
-    if span is None:
-        return None
     return next(
         (
             assignment
@@ -176,22 +199,41 @@ def _assignment_at(assignments, span, on: dt.date):
     )
 
 
-def _status_at(person: PersonInPeriod, contract) -> str:
+def _status_at(spell: Spell, contract) -> str:
     """Situación del vínculo a la fecha del reporte, no la de hoy.
 
     El estado laboral de la ficha está materializado y **no tiene historia**
     (ADR-012): dice lo que pasa hoy. De un período solo puede afirmarse algo más
     modesto: si el vínculo seguía vivo esa fecha, o si ya había terminado y cómo.
+
+    Si ya había terminado, **el cómo sale de los hechos y no del estado del
+    contrato**: `expire_contracts` marca el vencimiento cuando corre, así que
+    entre el día en que se acaba un plazo y el día en que pasa el comando el
+    contrato sigue diciendo «activo». Leerlo daría una fila que afirma a la vez
+    «activo» y «el vínculo terminó el día 5», y daría dos respuestas distintas al
+    mismo período según si el mantenimiento ya corrió.
+
     Cuando el cierre del período es hoy —el caso normal— la fecha coincide y el
-    estado del contrato es el bueno.
+    estado del contrato sí es el bueno: es el único que distingue una suspensión.
     """
-    end = person.span.end
-    if end is not None and end <= person.on:
-        return contract.get_status_display()
-    if person.on >= timezone.localdate():
+    if spell.ended_within:
+        return _("Terminated") if spell.span.terminated else _("Expired")
+    if spell.on >= timezone.localdate():
         return contract.get_status_display()
     # Vivo esa fecha. No puede decirse más: la suspensión tampoco tiene historia.
     return _("Active")
+
+
+# Los pies de tabla llevan plural: «1 personas» en el pie de un reporte de una
+# persona es el tipo de detalle por el que alguien deja de confiar en el resto.
+
+
+def _count_people(count: int) -> str:
+    return ngettext("%(count)s person", "%(count)s people", count) % {"count": count}
+
+
+def _count_documents(count: int) -> str:
+    return ngettext("%(count)s document", "%(count)s documents", count) % {"count": count}
 
 
 def _minutes_to_hours(minutes: int) -> Decimal:
@@ -213,7 +255,12 @@ def attendance_report(user, filters: Filters) -> ReportResult:
         Column("late", _("Late arrivals"), numeric=True),
         Column("absences", _("Absences"), numeric=True),
     ]
-    people = _people(user, filters)
+    # Exige vínculo en el período: una fila de ceros sobre alguien que entró
+    # después no es un dato, es ruido, y además ocupa sitio en un reporte que se
+    # recorta por número de filas. Era también lo que hacía que **poner el filtro
+    # de área cambiara el criterio** de quién entra, porque sin asignación no hay
+    # departamento con el que comparar.
+    people = [person for person in _people(user, filters) if person.was_employed]
     totals_by_employee = attendance_selectors.period_totals(
         [person.employee.pk for person in people], filters.date_from, filters.date_to
     )
@@ -268,19 +315,19 @@ def leave_report(user, filters: Filters) -> ReportResult:
         Column("balance", _("Balance today"), numeric=True),
     ]
     # Aquí no se exige vínculo en el período: lo que se lista son las solicitudes
-    # que caen en él, y una solicitud es por sí misma la prueba de que lo hubo.
-    people = {person.employee.pk: person.employee for person in _people(user, filters)}
-    requests = (
-        leave_selectors.requests_visible_for(user)
-        .filter(
-            employee__in=people.keys(),
-            start_date__lte=filters.date_to,
-            end_date__gte=filters.date_from,
-        )
-        .order_by("employee__person__last_name", "start_date")
+    # que caen en él, y una solicitud es por sí misma la prueba de que lo hubo. El
+    # alcance ya lo pone `requests_visible_for`, así que solo hace falta resolver
+    # a las personas cuando se pidió acotar por área.
+    requests = leave_selectors.requests_visible_for(user).filter(
+        start_date__lte=filters.date_to, end_date__gte=filters.date_from
     )
+    if filters.department is not None:
+        requests = requests.filter(
+            employee__in=[person.employee.pk for person in _people(user, filters)]
+        )
+    requests = requests.order_by("employee__person__last_name", "start_date")
 
-    balances = leave_selectors.balances_of(people.keys())
+    balances = leave_selectors.balances_of({item.employee_id for item in requests})
     rows: list[dict[str, Any]] = []
     for item in requests:
         rows.append(
@@ -326,25 +373,30 @@ def headcount_report(user, filters: Filters) -> ReportResult:
         Column("position", _("Position")),
     ]
     people = [person for person in _people(user, filters) if person.was_employed]
-    # El tipo de contrato es lo único que hay que leer del contrato en sí: se
-    # traen todos de una vez, no uno por fila.
-    contracts = contract_selectors.contracts_by_id([person.span.contract_id for person in people])
+    # **Una fila por vínculo**, no por persona: quien salió y volvió a entrar
+    # dentro del rango tuvo dos, y la baja de en medio tiene que verse en alguna
+    # fila, no solo en el pie. El tipo de contrato es lo único que hay que leer del
+    # contrato en sí: se traen todos de una vez.
+    spells = [(person, spell) for person in people for spell in person.spells]
+    contracts = contract_selectors.contracts_by_id(
+        [spell.span.contract_id for _person, spell in spells]
+    )
 
     rows: list[dict[str, Any]] = []
-    for person in people:
-        contract = contracts[person.span.contract_id]
+    for person, spell in spells:
+        contract = contracts[spell.span.contract_id]
         rows.append(
             {
                 "employee_code": person.employee.employee_code,
                 "employee": person.employee.person.full_name,
                 "hire_date": person.employee.hire_date,
-                "status": _status_at(person, contract),
+                "status": _status_at(spell, contract),
                 "contract_type": contract.get_contract_type_display(),
-                "contract_start": person.span.start,
+                "contract_start": spell.span.start,
                 # El fin que importa es el **efectivo**: una baja anticipada
                 # termina el vínculo aunque el plazo pactado dijera otra cosa.
-                "contract_end": person.span.end,
-                "position": person.position_title,
+                "contract_end": spell.span.end,
+                "position": spell.position_title,
             }
         )
 
@@ -354,7 +406,8 @@ def headcount_report(user, filters: Filters) -> ReportResult:
         if row["contract_end"] and filters.date_from <= row["contract_end"] <= filters.date_to
     ]
     totals = {
-        "employee_code": _("%(count)s people") % {"count": len(rows)},
+        # Personas, no filas: dos vínculos de la misma persona son una persona.
+        "employee_code": _count_people(len(people)),
         "contract_end": _("%(count)s ending") % {"count": len(ending)},
     }
     return _limited(ReportResult(columns=columns, rows=rows, totals=totals))
@@ -384,14 +437,19 @@ def documents_report(user, filters: Filters) -> ReportResult:
         Column("expires_on", _("Expires")),
         Column("state", _("Status")),
     ]
-    people = {person.employee.pk for person in _people(user, filters)}
-    documents = (
-        document_selectors.documents_in_period(
-            user, date_from=filters.date_from, date_to=filters.date_to
-        )
-        .filter(employee__in=people)
-        .order_by("employee__person__last_name", "expires_on")
+    # Sin exigir vínculo en el período: un expediente existe antes de que empiece
+    # el vínculo —alguien en proceso de alta ya tiene documentos— y sigue
+    # existiendo después. El alcance lo pone `documents_in_period`; acotar por
+    # persona solo hace falta si se pidió un área, y pedir un área sí implica
+    # haber tenido asignación en ella durante el período.
+    documents = document_selectors.documents_in_period(
+        user, date_from=filters.date_from, date_to=filters.date_to
     )
+    if filters.department is not None:
+        documents = documents.filter(
+            employee__in=[person.employee.pk for person in _people(user, filters)]
+        )
+    documents = documents.order_by("employee__person__last_name", "expires_on")
 
     rows: list[dict[str, Any]] = []
     expiring = 0
@@ -401,6 +459,11 @@ def documents_report(user, filters: Filters) -> ReportResult:
             and filters.date_from <= document.expires_on <= filters.date_to
         )
         expiring += 1 if in_window else 0
+        # Vencido **al cierre del período**, no hoy: `is_expired` compara contra la
+        # fecha de hoy, así que un documento vigente en marzo de 2025 salía
+        # «vencido» en el reporte de marzo solo porque caducó en junio, y el mismo
+        # período daba una respuesta distinta según el día en que se pidiera.
+        expired = document.expires_on is not None and document.expires_on < filters.date_to
         rows.append(
             {
                 "employee_code": document.employee.employee_code,
@@ -414,13 +477,13 @@ def documents_report(user, filters: Filters) -> ReportResult:
                 "issued_on": document.issued_on,
                 "expires_on": document.expires_on,
                 "state": _("expired")
-                if document.is_expired
+                if expired
                 else (_("expiring soon") if in_window else _("current")),
             }
         )
 
     totals = {
-        "employee_code": _("%(count)s documents") % {"count": len(rows)},
+        "employee_code": _count_documents(len(rows)),
         "expires_on": _("%(count)s in the period") % {"count": expiring},
     }
     return _limited(ReportResult(columns=columns, rows=rows, totals=totals))

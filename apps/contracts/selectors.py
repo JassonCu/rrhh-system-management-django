@@ -181,41 +181,6 @@ def live_contract_of(employee_id: int) -> EmploymentContract | None:
     ).first()
 
 
-def contract_covering(employee_id: int, on: dt.date) -> EmploymentContract | None:
-    """El contrato que cubría ese día, **aunque hoy esté terminado o vencido**.
-
-    `live_contract_of` responde «¿qué vínculo hay hoy?». Un reporte de marzo
-    necesita otra pregunta: «¿qué vínculo había en marzo?». Responder la primera
-    para contestar la segunda hace que un reporte del pasado cambie cada vez que
-    alguien firma un contrato nuevo, que es lo contrario de un reporte.
-
-    Sin alcance de usuario, como `live_contract_of`: lo acota quien llama.
-    """
-    return (
-        EmploymentContract.objects.filter(_contract_covers(on), employee_id=employee_id)
-        .exclude(status=ContractStatus.DRAFT)
-        .order_by("-start_date")
-        .first()
-    )
-
-
-def contracts_overlapping(
-    employee_id: int, *, start: dt.date, end: dt.date
-) -> QuerySet[EmploymentContract]:
-    """Contratos que tocaron ese rango, del más reciente al más antiguo.
-
-    Sirve para describir un período en el que el vínculo **terminó**: si nadie
-    cubría el cierre, el último que lo tocó es el que lo cuenta.
-    """
-    return (
-        EmploymentContract.objects.filter(
-            _contract_ends_on_or_after(start), start_date__lte=end, employee_id=employee_id
-        )
-        .exclude(status=ContractStatus.DRAFT)
-        .order_by("-start_date")
-    )
-
-
 @dataclass(frozen=True)
 class ContractSpan:
     """Un vínculo visto como intervalo, con lo poco que un cálculo necesita.
@@ -230,19 +195,28 @@ class ContractSpan:
     company_id: int
     start: dt.date
     end: dt.date | None
+    #: Si el vínculo terminó por una **baja** y no por agotarse el plazo. La
+    #: diferencia se deduce de los hechos y no del estado del contrato, que solo
+    #: dice «vencido» después de que corra `expire_contracts`.
+    terminated: bool = False
 
     def covers(self, day: dt.date) -> bool:
         return self.start <= day and (self.end is None or day <= self.end)
 
 
 def contract_spans(employee_ids, *, start: dt.date, end: dt.date) -> dict[int, list[ContractSpan]]:
-    """Vínculos de **varias** personas que tocan el rango, en una sola consulta.
+    """Vínculos de varias personas que tocan el rango, en una sola consulta.
 
-    Versión en bloque de `contract_covering`. Preguntar de a una cuesta una
-    consulta por persona —y por día, si además hay que recorrer el calendario—,
-    que es exactamente cómo se construye un reporte que no se puede usar.
+    Responde «¿qué vínculo había **entonces**?», no «¿qué vínculo hay hoy?», que
+    es lo que contesta `live_contract_of`: alcanza los terminados y los vencidos,
+    y excluye los borradores, porque nadie está contratado por un borrador.
+    Preguntarlo de a una persona cuesta una consulta por persona —y por día, si
+    además hay que recorrer el calendario—, que es exactamente cómo se construye
+    un reporte que no se puede usar.
 
-    Cada lista viene del más reciente al más antiguo, como `contracts_overlapping`.
+    Cada lista viene **del más reciente al más antiguo**, y quien la recorre se
+    apoya en eso: RN-14 prohíbe que dos vínculos de la misma persona se solapen,
+    así que mayor `start_date` es, sin ambigüedad, el más reciente.
     """
     spans: dict[int, list[ContractSpan]] = {}
     if not employee_ids:
@@ -265,6 +239,7 @@ def contract_spans(employee_ids, *, start: dt.date, end: dt.date) -> dict[int, l
                 company_id=company_id,
                 start=start_date,
                 end=termination or planned,
+                terminated=termination is not None,
             )
         )
     return spans

@@ -454,9 +454,19 @@ mide tiempo —en CI no sería fiable— sino forma: si alguien vuelve a consult
 dentro de un bucle, la prueba lo dice, y lo dice con dos empleados en lugar de
 esperar a que se note en producción con doscientos.
 
-**Pendiente:** la pantalla de asistencia de una persona sigue calculando día a
-día y, para quien ya no trabaja aquí, da cero horas esperadas en los meses que sí
-trabajó. Es el mismo defecto que ADR-024 corrigió en los reportes, en la Fase 5.
+**Revisado después:** dos revisiones de código sobre ADR-024 encontraron cinco
+defectos —entre ellos que una **recontratación** dentro del rango borraba del
+reporte la baja ocurrida en medio— y, lo más incómodo, que **dos de las pruebas
+nuevas no probaban lo que decían**: la de rendimiento del reporte de ausencias
+pasaba con el bucle de filas vacío. Corregido todo y anotado en la propia página
+de ADR-024, que tenía dos afirmaciones de más.
+
+**Pendiente:** la pantalla de asistencia de una persona sigue calculando día a día
+y apoyándose en la jornada asignada en lugar del vínculo, así que cobra horas
+esperadas de días en que el vínculo ya no existía —un mes entero por un contrato
+que terminó el día 14— y da cero a quien ya no trabaja aquí. Es el mismo defecto
+que ADR-024 corrigió en los reportes, en la Fase 5. Dato adyacente: `terminate_contract`
+cierra el salario y el puesto, pero **no** la asignación de jornada.
 
 ---
 

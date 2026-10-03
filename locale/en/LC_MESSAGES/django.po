@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: PACKAGE VERSION\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-10-01 22:44-0600\n"
+"POT-Creation-Date: 2026-10-01 23:28-0600\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -3246,6 +3246,18 @@ msgstr ""
 msgid "Reports"
 msgstr ""
 
+#, python-format
+msgid "%(count)s person"
+msgid_plural "%(count)s people"
+msgstr[0] ""
+msgstr[1] ""
+
+#, python-format
+msgid "%(count)s document"
+msgid_plural "%(count)s documents"
+msgstr[0] ""
+msgstr[1] ""
+
 msgid "Expected hours"
 msgstr ""
 
@@ -3268,18 +3280,10 @@ msgid "Contract end"
 msgstr ""
 
 #, python-format
-msgid "%(count)s people"
-msgstr ""
-
-#, python-format
 msgid "%(count)s ending"
 msgstr ""
 
 msgid "current"
-msgstr ""
-
-#, python-format
-msgid "%(count)s documents"
 msgstr ""
 
 #, python-format

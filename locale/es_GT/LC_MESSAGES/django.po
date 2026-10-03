@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: Ceiba RH\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-10-01 22:44-0600\n"
+"POT-Creation-Date: 2026-10-01 23:28-0600\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: Equipo Ceiba RH\n"
 "Language-Team: es_GT\n"
@@ -3453,6 +3453,18 @@ msgstr "Grado salarial creado."
 msgid "Reports"
 msgstr "Reportes"
 
+#, python-format
+msgid "%(count)s person"
+msgid_plural "%(count)s people"
+msgstr[0] "%(count)s persona"
+msgstr[1] "%(count)s personas"
+
+#, python-format
+msgid "%(count)s document"
+msgid_plural "%(count)s documents"
+msgstr[0] "%(count)s documento"
+msgstr[1] "%(count)s documentos"
+
 #
 msgid "Expected hours"
 msgstr "Horas esperadas"
@@ -3482,20 +3494,12 @@ msgid "Contract end"
 msgstr "Fin del contrato"
 
 #, python-format
-msgid "%(count)s people"
-msgstr "%(count)s personas"
-
-#, python-format
 msgid "%(count)s ending"
 msgstr "%(count)s por terminar"
 
 #
 msgid "current"
 msgstr "vigente"
-
-#, python-format
-msgid "%(count)s documents"
-msgstr "%(count)s documentos"
 
 #, python-format
 msgid "%(count)s in the period"
